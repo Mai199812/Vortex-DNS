@@ -24,9 +24,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.vortexdns.app.data.DnsCatalog
 import com.vortexdns.app.data.DnsProvider
-import com.vortexdns.app.shizuku.ShizukuDnsController
 import com.vortexdns.app.vpn.DnsVpnService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
 
 class MainActivity : ComponentActivity() {
 
@@ -36,36 +38,46 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            pendingProvider?.let { startVpnService(it) }
+            pendingProvider?.let(::startVpnService)
+        } else {
+            DnsEventLog.record("WARN", "Permiso VPN rechazado; no se cambió la conexión")
         }
         pendingProvider = null
     }
 
+    private val exportLogsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            lifecycleScope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val output = contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Android no pudo abrir el archivo de destino")
+                        output.bufferedWriter(Charsets.UTF_8).use { it.write(DnsEventLog.exportText()) }
+                    }
+                    DnsEventLog.record("INFO", "Registros exportados")
+                } catch (error: IOException) {
+                    DnsEventLog.record("ERROR", "No se pudieron exportar los registros: ${error.message}")
+                } catch (error: SecurityException) {
+                    DnsEventLog.record("ERROR", "Sin permiso para guardar el archivo: ${error.message}")
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DnsEventLog.record("INFO", "VortexDNS iniciado")
         setContent {
             VortexScreen(
-                onConnectHybrid = { provider ->
-                    lifecycleScope.launch {
-                        if (ShizukuDnsController.hasPermission() && provider.dotHostname.isNotBlank()) {
-                            ShizukuDnsController.applyPrivateDns(provider.dotHostname)
-                        }
-                        requestAndStartVpn(provider)
-                    }
-                },
+                onConnect = ::requestAndStartVpn,
                 onDisconnect = {
                     stopService(Intent(this, DnsVpnService::class.java).apply {
                         action = DnsVpnService.ACTION_STOP
                     })
-                    lifecycleScope.launch {
-                        if (ShizukuDnsController.hasPermission()) {
-                            ShizukuDnsController.setAutomaticDns()
-                        }
-                    }
                 },
-                onRequestShizuku = {
-                    ShizukuDnsController.requestPermission()
-                }
+                onExportLogs = { exportLogsLauncher.launch("VortexDNS-logs.txt") }
             )
         }
     }
@@ -85,8 +97,6 @@ class MainActivity : ComponentActivity() {
             action = DnsVpnService.ACTION_START
             putExtra(DnsVpnService.EXTRA_IPV4_PRIMARY, provider.ipv4Primary)
             putExtra(DnsVpnService.EXTRA_IPV4_SECONDARY, provider.ipv4Secondary)
-            putExtra(DnsVpnService.EXTRA_IPV6_PRIMARY, provider.ipv6Primary)
-            putExtra(DnsVpnService.EXTRA_IPV6_SECONDARY, provider.ipv6Secondary)
             putExtra(DnsVpnService.EXTRA_PROVIDER_NAME, provider.name)
         }
         startForegroundService(serviceIntent)
@@ -95,22 +105,27 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun VortexScreen(
-    onConnectHybrid: (DnsProvider) -> Unit,
+    onConnect: (DnsProvider) -> Unit,
     onDisconnect: () -> Unit,
-    onRequestShizuku: () -> Unit
+    onExportLogs: () -> Unit
 ) {
     var selected by remember { mutableStateOf(DnsCatalog.providers.first()) }
     var query by remember { mutableStateOf("") }
-    var connected by remember { mutableStateOf(DnsVpnService.isRunning) }
+    var onlyUnfiltered by remember { mutableStateOf(true) }
+    val connected by DnsEventLog.vpnRunning.collectAsState()
+    val events by DnsEventLog.events.collectAsState()
 
-    val filtered = remember(query) {
-        val q = query.trim().lowercase()
-        if (q.isEmpty()) DnsCatalog.providers
-        else DnsCatalog.providers.filter {
-            it.name.lowercase().contains(q) ||
-                it.category.lowercase().contains(q) ||
-                it.ipv4Primary.contains(q) ||
-                it.dotHostname.lowercase().contains(q)
+    val filtered = remember(query, onlyUnfiltered) {
+        val normalizedQuery = query.trim().lowercase()
+        DnsCatalog.providers.filter { provider ->
+            val matchesQuery = normalizedQuery.isEmpty() ||
+                provider.name.lowercase().contains(normalizedQuery) ||
+                provider.category.lowercase().contains(normalizedQuery) ||
+                provider.ipv4Primary.contains(normalizedQuery) ||
+                provider.dotHostname.lowercase().contains(normalizedQuery)
+            val matchesFiltering = !onlyUnfiltered ||
+                (!provider.blocksAds && !provider.blocksMalware && !provider.blocksAdult)
+            matchesQuery && matchesFiltering
         }
     }
 
@@ -122,37 +137,50 @@ private fun VortexScreen(
     ) {
         Text("VortexDNS", color = Color(0xFFF1F5F9), fontSize = 24.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Moto G34 5G · arm64-v8a · ${DnsCatalog.providers.size} proveedores DNS",
+            "DNS UDP · ${DnsCatalog.providers.size} proveedores",
             color = Color(0xFF94A3B8),
             fontSize = 12.sp
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = {
-                    if (connected) {
-                        onDisconnect()
-                        connected = false
-                    } else {
-                        onConnectHybrid(selected)
-                        connected = true
-                    }
+                    if (connected) onDisconnect() else onConnect(selected)
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (connected) Color(0xFF16A34A) else Color(0xFF0EA5E9)
                 ),
                 modifier = Modifier.weight(1f)
             ) {
-                Text(if (connected) "Desconectar" else "Activar DNS + VPN")
+                Text(if (connected) "Desconectar" else "Activar DNS")
             }
-
-            OutlinedButton(onClick = onRequestShizuku) {
-                Text("ShizukuNext", color = Color(0xFF38BDF8))
+            OutlinedButton(onClick = onExportLogs) {
+                Text("Exportar")
             }
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(
+                selected = onlyUnfiltered,
+                onClick = { onlyUnfiltered = !onlyUnfiltered },
+                label = { Text("Sin filtros conocidos") }
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "${filtered.size} proveedores",
+                color = Color(0xFF94A3B8),
+                fontSize = 12.sp
+            )
+        }
+        Text(
+            "El comportamiento depende de las políticas declaradas por cada proveedor.",
+            color = Color(0xFF64748B),
+            fontSize = 11.sp
+        )
+
+        Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
@@ -160,9 +188,12 @@ private fun VortexScreen(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
 
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
             items(filtered, key = { it.id }) { provider ->
                 val isSelected = provider.id == selected.id
                 Column(
@@ -183,6 +214,33 @@ private fun VortexScreen(
                         fontFamily = FontFamily.Monospace
                     )
                 }
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Consola de eventos", color = Color(0xFFF1F5F9), fontWeight = FontWeight.SemiBold)
+            Text("${events.size} / 300", color = Color(0xFF64748B), fontSize = 11.sp)
+        }
+        LazyColumn(
+            reverseLayout = true,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(132.dp)
+                .background(Color(0xFF121821), RoundedCornerShape(8.dp))
+                .padding(8.dp)
+        ) {
+            items(events.asReversed()) { event ->
+                Text(
+                    "${event.timestamp.substringAfter('T')}  ${event.level}: ${event.message}",
+                    color = if (event.level == "ERROR") Color(0xFFF87171) else Color(0xFFCBD5E1),
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
             }
         }
     }

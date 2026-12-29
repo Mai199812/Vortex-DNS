@@ -1,12 +1,14 @@
 # VortexDNS — Proyecto Android (Moto G34 5G)
 
-Proyecto Android en Kotlin + Jetpack Compose con integración **Shizuku / ShizukuNext** y **VpnService** local, precargado con **57 proveedores DNS**.
+Proyecto Android en Kotlin + Jetpack Compose con un túnel VPN local que reenvía consultas DNS IPv4/UDP a uno de **57 proveedores**. La consola muestra eventos de conexión y errores; no registra los dominios consultados.
 
 ## Perfil de dispositivo
 - **Dispositivo**: Motorola Moto G34 5G (Snapdragon 695 5G · `arm64-v8a`)
 - **Android**: 14 / 15 (My UX)
 - **Paquete (`applicationId`)**: `com.vortexdns.app`
 - **Versión**: `1.0.0` (`versionCode = 1`)
+
+El filtro **Sin filtros conocidos** prioriza proveedores que, según los metadatos incluidos, no bloquean anuncios, malware ni contenido adulto. Las políticas y disponibilidad dependen del proveedor; VortexDNS no puede garantizar que un resolver sea totalmente sin filtros. El túnel maneja consultas DNS IPv4 por UDP; no inspecciona el tráfico web ni ofrece proxy TCP.
 
 ## Cómo obtener el APK
 
